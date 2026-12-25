@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fnthink_calculator/core/utils/date_calc.dart';
@@ -26,7 +27,10 @@ void configureSurface(WidgetTester tester) {
 }
 
 String valueOf(WidgetTester tester, String key) {
-  return tester.widget<Text>(find.byKey(Key(key))).data!;
+  final text = tester.widget<Text>(find.byKey(Key(key)));
+  return text.data ??
+      text.textSpan?.toPlainText(includePlaceholders: false) ??
+      '';
 }
 
 String displayPart(WidgetTester tester, String segment) {
@@ -53,6 +57,94 @@ Future<void> tapKey(WidgetTester tester, String key) async {
   await tester.pump();
   await tester.tap(find.byKey(Key(key)));
   await tester.pump();
+}
+
+Future<void> tapDigits(WidgetTester tester, String digits) async {
+  for (final ch in digits.split('')) {
+    await tapKey(tester, 'duration-key-$ch');
+  }
+}
+
+Future<void> enterDuration(WidgetTester tester, int h, int m, int s) async {
+  await tapKey(tester, 'duration-display-hours');
+  await tapDigits(tester, h.toString());
+  await tapKey(tester, 'duration-display-minutes');
+  await tapDigits(tester, m.toString());
+  await tapKey(tester, 'duration-display-seconds');
+  await tapDigits(tester, s.toString());
+}
+
+Future<void> tapExpressionAt(
+  WidgetTester tester,
+  Offset Function(RenderParagraph render) localPoint,
+) async {
+  final expression = find.byKey(const Key('duration-calc-expression'));
+  await tester.ensureVisible(expression);
+  await tester.pump();
+
+  final scrollable = find
+      .ancestor(of: expression, matching: find.byType(Scrollable))
+      .first;
+  final position = tester.state<ScrollableState>(scrollable).position;
+  final viewportRect = tester.getRect(scrollable);
+
+  Offset globalPoint(RenderParagraph render) =>
+      render.localToGlobal(localPoint(render));
+
+  var render = tester.renderObject<RenderParagraph>(expression);
+  var point = globalPoint(render);
+  if (point.dx < viewportRect.left + 4 || point.dx > viewportRect.right - 4) {
+    final target =
+        (position.pixels +
+                (point.dx - (viewportRect.left + viewportRect.width / 2)))
+            .clamp(0.0, position.maxScrollExtent);
+    position.jumpTo(target);
+    await tester.pump();
+    render = tester.renderObject<RenderParagraph>(expression);
+    point = globalPoint(render);
+  }
+  await tester.tapAt(point);
+  await tester.pump();
+  await tester.pump();
+}
+
+/// 点击算式中第 [charIndex] 个字符（从 0 开始的字符下标）的中心位置。
+Future<void> tapExpressionChar(WidgetTester tester, int charIndex) {
+  return tapExpressionAt(tester, (render) {
+    final a = render
+        .getOffsetForCaret(TextPosition(offset: charIndex), Rect.zero)
+        .dx;
+    final b = render
+        .getOffsetForCaret(TextPosition(offset: charIndex + 1), Rect.zero)
+        .dx;
+    return Offset((a + b) / 2, render.size.height / 2);
+  });
+}
+
+/// 点击算式中第 [caretOffset] 个光标位置，用于精确落入空格或末尾间隙。
+Future<void> tapExpressionCaretAt(WidgetTester tester, int caretOffset) {
+  return tapExpressionAt(tester, (render) {
+    final x = render
+        .getOffsetForCaret(TextPosition(offset: caretOffset), Rect.zero)
+        .dx;
+    return Offset(x + 0.5, render.size.height / 2);
+  });
+}
+
+Color? expressionLeafColor(WidgetTester tester, String leafText) {
+  final text = tester.widget<Text>(
+    find.byKey(const Key('duration-calc-expression')),
+  );
+  Color? found;
+  void visit(InlineSpan span) {
+    if (span is TextSpan) {
+      if (span.text == leafText) found = span.style?.color;
+      span.children?.forEach(visit);
+    }
+  }
+
+  visit(text.textSpan!);
+  return found;
 }
 
 void main() {
@@ -588,5 +680,362 @@ void main() {
     expect(valueOf(tester, 'age-nominal'), '21 岁');
     expect(find.byKey(const Key('age-days')), findsOneWidget);
     expect(find.byKey(const Key('age-next-birthday')), findsOneWidget);
+  });
+
+  testWidgets('上方共值实时预览含正在输入且空挂运算符不归零', (tester) async {
+    configureSurface(tester);
+    await tester.pumpWidget(harness(const TimeCalculationPage()));
+
+    await enterDuration(tester, 0, 30, 0);
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 00:30:00');
+
+    await tapKey(tester, 'duration-key-add');
+    expect(valueOf(tester, 'duration-calc-expression'), '00:30:00 +');
+    expect(durationDisplay(tester), '00:00:00');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 00:30:00');
+
+    await enterDuration(tester, 0, 15, 0);
+    expect(durationDisplay(tester), '00:15:00');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 00:45:00');
+
+    await tapKey(tester, 'duration-key-multiply');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '00:30:00 + 00:15:00 ×',
+    );
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 00:45:00');
+
+    await tapKey(tester, 'duration-key-2');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 01:00:00');
+
+    await tapKey(tester, 'duration-key-colon');
+    await tapKey(tester, 'duration-key-5');
+    expect(durationDisplay(tester), '2.5');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 01:07:30');
+
+    await tapKey(tester, 'duration-key-clear');
+    await enterDuration(tester, 1, 0, 0);
+    await tapKey(tester, 'duration-key-divide');
+    await tapKey(tester, 'duration-key-0');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 ÷ 0');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 —');
+    expect(find.byKey(const Key('duration-calc-error')), findsNothing);
+
+    await tapKey(tester, 'duration-key-2');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 00:30:00');
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '00:30:00');
+  });
+
+  testWidgets('结果态点击时间块修改并重新等号求值记历史', (tester) async {
+    configureSurface(tester);
+    final store = MemoryTimeHistoryStore();
+    await tester.pumpWidget(harness(TimeCalculationPage(historyStore: store)));
+
+    await enterDuration(tester, 1, 30, 0);
+    await tapKey(tester, 'duration-key-add');
+    await enterDuration(tester, 0, 45, 0);
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '02:15:00');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '01:30:00 + 00:45:00 =',
+    );
+    expect(store.load(), hasLength(1));
+
+    await tapExpressionChar(tester, 14);
+    expect(valueOf(tester, 'duration-calc-expression'), '01:30:00 + 00:45:00');
+    expect(durationDisplay(tester), '00:45:00');
+    expect(find.byKey(const Key('duration-display-minutes')), findsOneWidget);
+    expect(find.byKey(const Key('duration-expression-caret')), findsOneWidget);
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 02:15:00');
+    expect(expressionLeafColor(tester, '00:45:00'), CalcColors.orange);
+    expect(store.load(), hasLength(1));
+
+    await tapKey(tester, 'duration-display-minutes');
+    await tapDigits(tester, '15');
+    expect(durationDisplay(tester), '00:15:00');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:30:00 + 00:15:00');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 01:45:00');
+
+    await tapExpressionChar(tester, 3);
+    expect(durationDisplay(tester), '01:30:00');
+    expect(expressionLeafColor(tester, '01:30:00'), CalcColors.orange);
+    await tapKey(tester, 'duration-display-hours');
+    await tapKey(tester, 'duration-key-2');
+    expect(durationDisplay(tester), '02:30:00');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 02:45:00');
+
+    await tapKey(tester, 'duration-key-equals');
+    expect(find.byKey(const Key('duration-expression-caret')), findsNothing);
+    expect(durationDisplay(tester), '02:45:00');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '02:30:00 + 00:15:00 =',
+    );
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 02:45:00');
+    expect(store.load(), hasLength(2));
+    expect(store.load().first.expression, '02:30:00 + 00:15:00 =');
+    expect(store.load().first.resultText, '02:45:00');
+  });
+
+  testWidgets('计算中与结果态点击倍数块切换小数键盘修改', (tester) async {
+    configureSurface(tester);
+    await tester.pumpWidget(harness(const TimeCalculationPage()));
+
+    await enterDuration(tester, 1, 0, 0);
+    await tapKey(tester, 'duration-key-add');
+    await enterDuration(tester, 0, 30, 0);
+    await tapKey(tester, 'duration-key-multiply');
+    await tapDigits(tester, '1');
+    await tapKey(tester, 'duration-key-colon');
+    await tapKey(tester, 'duration-key-5');
+    expect(durationDisplay(tester), '1.5');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 01:45:00');
+
+    await tapExpressionChar(tester, 23);
+    expect(find.byKey(const Key('duration-calc-display')), findsOneWidget);
+    expect(find.byKey(const Key('duration-display-hours')), findsNothing);
+    expect(durationDisplay(tester), '1.5');
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('duration-key-colon')),
+        matching: find.text('.'),
+      ),
+      findsOneWidget,
+    );
+
+    await tapKey(tester, 'duration-key-2');
+    expect(durationDisplay(tester), '2');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '01:00:00 + 00:30:00 × 2',
+    );
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 02:00:00');
+
+    await tapKey(tester, 'duration-key-colon');
+    await tapKey(tester, 'duration-key-5');
+    expect(durationDisplay(tester), '2.5');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 02:15:00');
+
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '02:15:00');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '01:00:00 + 00:30:00 × 2.5 =',
+    );
+
+    await tapExpressionChar(tester, 23);
+    expect(durationDisplay(tester), '2.5');
+    await tapKey(tester, 'duration-key-sign');
+    expect(durationDisplay(tester), '2.5');
+    await tapKey(tester, 'duration-key-backspace');
+    expect(durationDisplay(tester), '2.');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 02:00:00');
+
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '02:00:00');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '01:00:00 + 00:30:00 × 2 =',
+    );
+  });
+
+  testWidgets('点击运算符直接替换及跨类别切换重置右操作数', (tester) async {
+    configureSurface(tester);
+    await tester.pumpWidget(harness(const TimeCalculationPage()));
+
+    await enterDuration(tester, 1, 0, 0);
+    await tapKey(tester, 'duration-key-add');
+    await enterDuration(tester, 0, 30, 0);
+    await tapKey(tester, 'duration-key-equals');
+
+    await tapExpressionChar(tester, 9);
+    expect(expressionLeafColor(tester, '+'), CalcColors.orange);
+    await tapKey(tester, 'duration-key-subtract');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 − 00:30:00');
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '00:30:00');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '01:00:00 − 00:30:00 =',
+    );
+
+    await tapExpressionChar(tester, 9);
+    await tapKey(tester, 'duration-key-multiply');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 × 0');
+    expect(durationDisplay(tester), '0');
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('duration-key-colon')),
+        matching: find.text('.'),
+      ),
+      findsOneWidget,
+    );
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 00:00:00');
+
+    await tapKey(tester, 'duration-key-3');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 03:00:00');
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '03:00:00');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 × 3 =');
+  });
+
+  testWidgets('间隙光标插入新项与成对删除保持算式合法', (tester) async {
+    configureSurface(tester);
+    await tester.pumpWidget(harness(const TimeCalculationPage()));
+
+    await enterDuration(tester, 1, 0, 0);
+    await tapKey(tester, 'duration-key-add');
+    await enterDuration(tester, 2, 0, 0);
+    await tapKey(tester, 'duration-key-equals');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '01:00:00 + 02:00:00 =',
+    );
+
+    await tapExpressionCaretAt(tester, 8);
+    expect(find.text('插入'), findsOneWidget);
+    expect(find.byKey(const Key('duration-expression-caret')), findsOneWidget);
+    expect(durationDisplay(tester), '00:00:00');
+
+    await tapKey(tester, 'duration-key-colon');
+    await tapDigits(tester, '15');
+    expect(durationDisplay(tester), '00:15:00');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '01:00:00 + 00:15:00 + 02:00:00',
+    );
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 03:15:00');
+
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '03:15:00');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '01:00:00 + 00:15:00 + 02:00:00 =',
+    );
+
+    await tapKey(tester, 'duration-key-backspace');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 + 00:15:00');
+    expect(find.byKey(const Key('duration-expression-caret')), findsOneWidget);
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 01:15:00');
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '01:15:00');
+
+    await tapExpressionCaretAt(tester, 9);
+    expect(expressionLeafColor(tester, '+'), CalcColors.orange);
+    await tapKey(tester, 'duration-key-backspace');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 01:00:00');
+
+    await tapKey(tester, 'duration-key-add');
+    expect(find.byKey(const Key('duration-expression-caret')), findsNothing);
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 +');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 01:00:00');
+
+    await tapKey(tester, 'duration-key-colon');
+    await tapDigits(tester, '30');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 01:30:00');
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '01:30:00');
+    expect(
+      valueOf(tester, 'duration-calc-expression'),
+      '01:00:00 + 00:30:00 =',
+    );
+  });
+
+  testWidgets('报错态点击算式直接恢复修改且编辑态除零可就地修复', (tester) async {
+    configureSurface(tester);
+    await tester.pumpWidget(harness(const TimeCalculationPage()));
+
+    await enterDuration(tester, 1, 0, 0);
+    await tapKey(tester, 'duration-key-divide');
+    await tapDigits(tester, '0');
+    await tapKey(tester, 'duration-key-equals');
+    expect(valueOf(tester, 'duration-calc-error'), '不能除以 0');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 ÷ 0 =');
+
+    await tapExpressionCaretAt(tester, 11);
+    expect(find.byKey(const Key('duration-calc-error')), findsNothing);
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 ÷ 0');
+    expect(durationDisplay(tester), '0');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 —');
+    expect(find.byKey(const Key('duration-expression-caret')), findsOneWidget);
+    await tapKey(tester, 'duration-key-sign');
+    expect(durationDisplay(tester), '0');
+
+    await tapKey(tester, 'duration-key-4');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 00:15:00');
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '00:15:00');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 ÷ 4 =');
+
+    await tapKey(tester, 'duration-key-clear');
+    await enterDuration(tester, 1, 0, 0);
+    await tapKey(tester, 'duration-key-divide');
+    await tapDigits(tester, '0');
+    await tapExpressionCaretAt(tester, 11);
+    await tapKey(tester, 'duration-key-equals');
+    expect(find.byKey(const Key('duration-calc-error')), findsNothing);
+    expect(find.byKey(const Key('duration-expression-caret')), findsOneWidget);
+    expect(durationDisplay(tester), '0');
+
+    await tapKey(tester, 'duration-key-5');
+    expect(valueOf(tester, 'duration-calc-total-seconds'), '共 00:12:00');
+    await tapKey(tester, 'duration-key-equals');
+    expect(durationDisplay(tester), '00:12:00');
+    expect(valueOf(tester, 'duration-calc-expression'), '01:00:00 ÷ 5 =');
+  });
+
+  testWidgets('长算式横向滑动跟随光标且编辑态卡片与按键尺寸不变', (tester) async {
+    configureSurface(tester);
+    await tester.pumpWidget(harness(const TimeCalculationPage()));
+
+    final card = find.byKey(const Key('duration-calc-card'));
+    final cardHeight = tester.getSize(card).height;
+    final keySize = tester.getSize(find.byKey(const Key('duration-key-7')));
+
+    for (var hour = 5; hour <= 9; hour++) {
+      await enterDuration(tester, hour, 0, 0);
+      await tapKey(tester, 'duration-key-add');
+    }
+    await enterDuration(tester, 10, 0, 0);
+    await tester.pump();
+
+    final scrollable = find
+        .ancestor(
+          of: find.byKey(const Key('duration-calc-expression')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    final scrollPosition = tester.state<ScrollableState>(scrollable).position;
+    expect(scrollPosition.maxScrollExtent, greaterThan(0));
+    expect(scrollPosition.pixels, greaterThan(0));
+    expect(tester.takeException(), isNull);
+
+    await tapExpressionChar(tester, 2);
+    expect(find.byKey(const Key('duration-expression-caret')), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+
+    final cardRect = tester.getRect(card);
+    final caretRect = tester.getRect(
+      find.byKey(const Key('duration-expression-caret')),
+    );
+    expect(caretRect.left, greaterThanOrEqualTo(cardRect.left));
+    expect(caretRect.right, lessThanOrEqualTo(cardRect.right));
+    expect(tester.getSize(card).height, closeTo(cardHeight, 0.5));
+    expect(
+      tester.getSize(find.byKey(const Key('duration-key-7'))).height,
+      closeTo(keySize.height, 0.5),
+    );
+    expect(
+      tester.getSize(find.byKey(const Key('duration-key-7'))).width,
+      closeTo(keySize.width, 0.5),
+    );
+
+    await tapKey(tester, 'duration-key-equals');
+    expect(find.byKey(const Key('duration-expression-caret')), findsNothing);
+    expect(tester.getSize(card).height, closeTo(cardHeight, 0.5));
+    expect(tester.takeException(), isNull);
   });
 }

@@ -33,6 +33,22 @@ class _ExprToken {
   BigRational get scalar => (operand as TimeScalarOperand).value;
 }
 
+class _ExpressionOffsets {
+  _ExpressionOffsets({
+    required this.text,
+    required this.operandStarts,
+    required this.operandEnds,
+    required this.operatorStarts,
+    required this.operatorEnds,
+  });
+
+  final String text;
+  final List<int> operandStarts;
+  final List<int> operandEnds;
+  final List<int> operatorStarts;
+  final List<int> operatorEnds;
+}
+
 class TimeCalculationView extends StatelessWidget {
   const TimeCalculationView({super.key, this.historyStore});
 
@@ -71,6 +87,13 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
   TimeHistoryStore? _historyStore;
   List<TimeHistoryEntry> _history = [];
 
+  bool _exprEditing = false;
+  int? _editOperandIndex;
+  int? _editOperatorIndex;
+  int _gapIndex = 0;
+  bool _scalarFresh = false;
+  final ScrollController _exprScrollController = ScrollController();
+
   @override
   void initState() {
     super.initState();
@@ -81,6 +104,12 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
     } else {
       unawaited(_loadHistoryStore());
     }
+  }
+
+  @override
+  void dispose() {
+    _exprScrollController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadHistoryStore() async {
@@ -97,12 +126,31 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
     });
   }
 
-  bool get _isScalarEntry =>
-      !_showResult &&
-      _error == null &&
-      _operators.isNotEmpty &&
-      (_operators.last == TimeOperator.multiply ||
-          _operators.last == TimeOperator.divide);
+  bool get _isScalarEntry {
+    if (_error != null || _showResult) return false;
+    if (_exprEditing) {
+      final operandIndex = _editOperandIndex;
+      if (operandIndex != null) return _slotIsScalar(operandIndex);
+      final operatorIndex = _editOperatorIndex;
+      if (operatorIndex != null) return _slotIsScalar(operatorIndex + 1);
+      return _gapExpectsScalar(_gapIndex);
+    }
+    return _operators.isNotEmpty && isTimeScalarOperator(_operators.last);
+  }
+
+  bool _slotIsScalar(int operandIndex) {
+    if (operandIndex <= 0 || operandIndex - 1 >= _operators.length) {
+      return false;
+    }
+    return isTimeScalarOperator(_operators[operandIndex - 1]);
+  }
+
+  bool _gapExpectsScalar(int gap) {
+    if (gap <= 0 || gap.isOdd) return false;
+    final operatorIndex = gap ~/ 2 - 1;
+    if (operatorIndex < 0 || operatorIndex >= _operators.length) return false;
+    return isTimeScalarOperator(_operators[operatorIndex]);
+  }
 
   bool get _isCurrentEntryEmpty =>
       _isScalarEntry ? _scalarBuffer.isEmpty : _buffer.isEmpty;
@@ -173,11 +221,43 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
 
   String get _totalText {
     if (_error != null) return '—';
-    if (_showResult) {
+    if (_showResult && !_exprEditing) {
       return '共 ${formatDurationAccumulated(_result!)}';
     }
-    if (_isScalarEntry) return '倍数';
-    return '共 ${formatDurationAccumulated(_entrySeconds)}';
+    final preview = _livePreviewSeconds;
+    if (preview == null) return '共 —';
+    return '共 ${formatDurationAccumulated(preview)}';
+  }
+
+  /// 上方「共 …」实时预览：包含正在输入的尾部；末尾未输入值的空挂运算符
+  /// 暂不计入，避免按完 + 或 × 后显示 0 或倍数占位。
+  int? get _livePreviewSeconds {
+    if (_error != null) return null;
+    if (_showResult) return _result;
+    final operands = <TimeOperand>[
+      for (final token in _operands) token.operand,
+    ];
+    final operators = List<TimeOperator>.of(_operators);
+    if (!_exprEditing) {
+      if (operators.isEmpty) {
+        operands.add(TimeDurationOperand(BigRational.fromInt(_entrySeconds)));
+      } else if (operands.length == operators.length) {
+        final tailEmpty =
+            _buffer.isEmpty && _scalarBuffer.isEmpty && !_negative;
+        if (tailEmpty) {
+          operators.removeLast();
+        } else {
+          operands.add(_editorToken(scalar: _isScalarEntry).operand);
+        }
+      }
+    }
+    if (operands.isEmpty) return null;
+    final value = tryPreviewTimeExpression(
+      operands: operands,
+      operators: operators,
+      maxAbsSeconds: BigInt.from(1000000000000),
+    );
+    return value?.toInt();
   }
 
   String get _displayMode {
@@ -233,10 +313,347 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
     _result = null;
     _showResult = false;
     _error = null;
+    _exprEditing = false;
+    _editOperandIndex = null;
+    _editOperatorIndex = null;
+    _gapIndex = 0;
+    _scalarFresh = false;
+  }
+
+  void _resetStagingFields() {
+    _hours = 0;
+    _minutes = 0;
+    _seconds = 0;
+    _active = _TimeSegment.hours;
+    _buffer = '';
+    _negative = false;
+    _scalarBuffer = '';
+    _scalarFresh = false;
+  }
+
+  _ExprToken _editorToken({required bool scalar}) {
+    if (scalar) {
+      final text = _scalarBuffer.isEmpty ? '0' : _scalarBuffer;
+      final value = BigRational.tryParse(text) ?? BigRational.zero;
+      return _ExprToken.scalar(value, text);
+    }
+    return _ExprToken.duration(BigRational.fromInt(_entrySeconds));
+  }
+
+  _ExprToken _zeroTokenForOperator(TimeOperator operator) {
+    return isTimeScalarOperator(operator)
+        ? _ExprToken.scalar(BigRational.zero, '0')
+        : _ExprToken.duration(BigRational.zero);
+  }
+
+  void _syncEditorToOperand(int index) {
+    if (index < 0 || index >= _operands.length) return;
+    _operands[index] = _editorToken(scalar: _slotIsScalar(index));
+  }
+
+  void _loadFieldsFromToken(_ExprToken token) {
+    _buffer = '';
+    _scalarFresh = true;
+    if (token.isScalar) {
+      _hours = 0;
+      _minutes = 0;
+      _seconds = 0;
+      _negative = false;
+      _scalarBuffer = token.displayText ?? '0';
+    } else {
+      final seconds = token.seconds.toBigInt().toInt();
+      final abs = seconds.abs();
+      _negative = seconds < 0;
+      _hours = abs ~/ 3600;
+      _minutes = (abs % 3600) ~/ 60;
+      _seconds = abs % 60;
+      _scalarBuffer = '';
+      _active = _TimeSegment.hours;
+    }
+  }
+
+  void _loadOperandToEditor(int index) {
+    _loadFieldsFromToken(_operands[index]);
+    _editOperandIndex = index;
+    _editOperatorIndex = null;
+    _gapIndex = 2 * index + 1;
+  }
+
+  void _selectOperatorForEdit(int index) {
+    _editOperandIndex = null;
+    _editOperatorIndex = index;
+    _loadFieldsFromToken(_operands[index + 1]);
+    _gapIndex = 2 * index;
+  }
+
+  void _selectGapForEdit(int gap) {
+    _editOperandIndex = null;
+    _editOperatorIndex = null;
+    _gapIndex = gap.clamp(0, math.max(0, 2 * _operands.length - 1));
+    _resetStagingFields();
+  }
+
+  void _enterExpressionEdit() {
+    if (_exprEditing) return;
+    final wasError = _error != null;
+    if (!_showResult && !wasError) {
+      if (_operands.isEmpty && _operators.isEmpty) return;
+      if (_operands.length == _operators.length) {
+        _appendCurrentOperand();
+      }
+    }
+    _exprEditing = true;
+    _showResult = false;
+    _result = null;
+    _error = null;
+    _gapIndex = 2 * _operands.length - 1;
+    _resetStagingFields();
+  }
+
+  void _exitExpressionEditToTail(TimeOperator operator) {
+    _exprEditing = false;
+    _editOperandIndex = null;
+    _editOperatorIndex = null;
+    _gapIndex = 0;
+    _resetStagingFields();
+    _operators.add(operator);
+    _resetEntry();
+  }
+
+  /// 在已有操作数 [afterOperandIndex] 之后插入 (运算符, 新操作数) 对，
+  /// 原后续操作数仍紧跟原运算符，类型不变。
+  void _insertPairAfterOperand(
+    int afterOperandIndex,
+    TimeOperator operator,
+    _ExprToken token,
+  ) {
+    _operators.insert(afterOperandIndex, operator);
+    _operands.insert(afterOperandIndex + 1, token);
+  }
+
+  /// 自由间隙首次敲数字时把暂存项落入 _operands，并附着到该新项。
+  int _materializeFreshOperandAtGap() {
+    final gap = _gapIndex.clamp(
+      0,
+      _operands.isEmpty ? 0 : 2 * _operands.length - 1,
+    );
+    final scalar = _gapExpectsScalar(gap);
+    final fresh = scalar
+        ? _ExprToken.scalar(BigRational.zero, '0')
+        : _ExprToken.duration(BigRational.zero);
+    final keepActive = _active;
+    final keepNegative = _negative;
+    late final int insertedIndex;
+    if (gap.isOdd) {
+      final afterOperand = gap ~/ 2;
+      _insertPairAfterOperand(afterOperand, TimeOperator.add, fresh);
+      insertedIndex = afterOperand + 1;
+    } else {
+      insertedIndex = gap ~/ 2;
+      final connector = insertedIndex == 0
+          ? TimeOperator.add
+          : _operators[insertedIndex - 1];
+      _operands.insert(insertedIndex, fresh);
+      _operators.insert(insertedIndex, connector);
+    }
+    _loadOperandToEditor(insertedIndex);
+    if (!scalar) {
+      _active = keepActive;
+      _negative = keepNegative;
+      _buffer = '';
+    }
+    return insertedIndex;
+  }
+
+  void _appendTimeDigit(String digit) {
+    if (_buffer.isEmpty) {
+      _buffer = '0';
+    }
+    if (_buffer == '0') {
+      if (digit == '0') return;
+      _buffer = digit;
+    } else {
+      final maxLength = _active == _TimeSegment.hours ? 5 : 2;
+      if (_buffer.length >= maxLength) return;
+      _buffer += digit;
+    }
+    _setActiveValue(int.tryParse(_buffer) ?? 0);
+    _normalizeSegments();
+    _buffer = _activeValueText;
+  }
+
+  void _backspaceTimeEntry() {
+    if (_buffer.isEmpty) {
+      _setActiveValue(0);
+      _normalizeSegments();
+      _buffer = _activeValueText;
+      return;
+    }
+    final next = _buffer.substring(0, _buffer.length - 1);
+    _buffer = next.isEmpty ? '0' : next;
+    _setActiveValue(int.tryParse(_buffer) ?? 0);
+    _normalizeSegments();
+    _buffer = _activeValueText;
+  }
+
+  void _editAppendDigit(String digit) {
+    if (_editOperandIndex == null && _editOperatorIndex != null) {
+      _editOperandIndex = _editOperatorIndex! + 1;
+      _editOperatorIndex = null;
+      _scalarFresh = _slotIsScalar(_editOperandIndex!);
+    }
+    if (_editOperandIndex == null) {
+      _materializeFreshOperandAtGap();
+    }
+    final index = _editOperandIndex!;
+    if (_slotIsScalar(index)) {
+      if (_scalarFresh) {
+        _scalarBuffer = digit;
+        _scalarFresh = false;
+      } else {
+        _appendScalarDigit(digit);
+      }
+    } else {
+      _appendTimeDigit(digit);
+    }
+    _syncEditorToOperand(index);
+  }
+
+  void _editBackspace() {
+    final operandIndex = _editOperandIndex;
+    if (operandIndex != null) {
+      if (_slotIsScalar(operandIndex)) {
+        _scalarFresh = false;
+        if (_scalarBuffer.isNotEmpty) {
+          _scalarBuffer = _scalarBuffer.substring(0, _scalarBuffer.length - 1);
+        }
+      } else {
+        _backspaceTimeEntry();
+      }
+      _syncEditorToOperand(operandIndex);
+      return;
+    }
+    final operatorIndex = _editOperatorIndex;
+    if (operatorIndex != null) {
+      // 删除选中运算符连同其右侧操作数，剩余项前置运算符不变。
+      _operators.removeAt(operatorIndex);
+      _operands.removeAt(operatorIndex + 1);
+      _selectGapForEdit(2 * operatorIndex + 1);
+      return;
+    }
+    final gap = _gapIndex.clamp(
+      0,
+      _operands.isEmpty ? 0 : 2 * _operands.length - 1,
+    );
+    if (gap == 0) return;
+    if (gap == 1) {
+      _operands[0] = _ExprToken.duration(BigRational.zero);
+      _selectGapForEdit(1);
+      return;
+    }
+    final operandToRemove = gap ~/ 2;
+    _operands.removeAt(operandToRemove);
+    _operators.removeAt(operandToRemove - 1);
+    _selectGapForEdit(2 * operandToRemove - 1);
+  }
+
+  void _editOperatorInEdit(TimeOperator operator) {
+    final operandIndex = _editOperandIndex;
+    if (operandIndex != null) {
+      _syncEditorToOperand(operandIndex);
+      if (operandIndex >= _operators.length) {
+        _exitExpressionEditToTail(operator);
+        return;
+      }
+      final oldScalar = _slotIsScalar(operandIndex + 1);
+      final newScalar = isTimeScalarOperator(operator);
+      _operators[operandIndex] = operator;
+      if (oldScalar != newScalar) {
+        _operands[operandIndex + 1] = _zeroTokenForOperator(operator);
+      }
+      _loadOperandToEditor(operandIndex + 1);
+      return;
+    }
+    final operatorIndex = _editOperatorIndex;
+    if (operatorIndex != null) {
+      final oldScalar = _slotIsScalar(operatorIndex + 1);
+      final newScalar = isTimeScalarOperator(operator);
+      _operators[operatorIndex] = operator;
+      if (oldScalar != newScalar) {
+        _operands[operatorIndex + 1] = _zeroTokenForOperator(operator);
+        _loadOperandToEditor(operatorIndex + 1);
+      } else {
+        _selectOperatorForEdit(operatorIndex);
+      }
+      return;
+    }
+    final gap = _gapIndex.clamp(
+      0,
+      _operands.isEmpty ? 0 : 2 * _operands.length - 1,
+    );
+    if (gap == 0) return;
+    if (gap.isOdd) {
+      if (gap == 2 * _operands.length - 1) {
+        _exitExpressionEditToTail(operator);
+        return;
+      }
+      final afterOperand = gap ~/ 2;
+      _insertPairAfterOperand(
+        afterOperand,
+        operator,
+        _zeroTokenForOperator(operator),
+      );
+      _loadOperandToEditor(afterOperand + 1);
+      return;
+    }
+    final rightOperand = gap ~/ 2;
+    final oldScalar = _slotIsScalar(rightOperand);
+    final newScalar = isTimeScalarOperator(operator);
+    _operators[rightOperand - 1] = operator;
+    if (oldScalar != newScalar) {
+      _operands[rightOperand] = _zeroTokenForOperator(operator);
+    }
+    _loadOperandToEditor(rightOperand);
+  }
+
+  void _colonOrDotInEdit() {
+    if (_isScalarEntry) {
+      if (_editOperandIndex == null && _editOperatorIndex == null) {
+        _materializeFreshOperandAtGap();
+        _scalarFresh = false;
+      } else if (_editOperandIndex == null) {
+        _editOperandIndex = _editOperatorIndex! + 1;
+        _editOperatorIndex = null;
+      }
+      if (_scalarFresh) {
+        if (!_scalarBuffer.contains('.')) {
+          _scalarBuffer = _scalarBuffer.isEmpty ? '0.' : '$_scalarBuffer.';
+        }
+        _scalarFresh = false;
+      } else {
+        _appendScalarDot();
+      }
+      _syncEditorToOperand(_editOperandIndex!);
+      return;
+    }
+    if (_editOperatorIndex != null) {
+      _editOperandIndex = _editOperatorIndex! + 1;
+      _editOperatorIndex = null;
+    }
+    _active = switch (_active) {
+      _TimeSegment.hours => _TimeSegment.minutes,
+      _TimeSegment.minutes => _TimeSegment.seconds,
+      _TimeSegment.seconds => _TimeSegment.hours,
+    };
+    _buffer = '';
   }
 
   void _appendDigit(String digit) {
     setState(() {
+      if (_exprEditing) {
+        _editAppendDigit(digit);
+        return;
+      }
       if (_error != null || _showResult) {
         _resetCalculation();
       }
@@ -244,20 +661,7 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
         _appendScalarDigit(digit);
         return;
       }
-      if (_buffer.isEmpty) {
-        _buffer = '0';
-      }
-      if (_buffer == '0') {
-        if (digit == '0') return;
-        _buffer = digit;
-      } else {
-        final maxLength = _active == _TimeSegment.hours ? 5 : 2;
-        if (_buffer.length >= maxLength) return;
-        _buffer += digit;
-      }
-      _setActiveValue(int.tryParse(_buffer) ?? 0);
-      _normalizeSegments();
-      _buffer = _activeValueText;
+      _appendTimeDigit(digit);
     });
   }
 
@@ -283,6 +687,17 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
   void _selectSegment(_TimeSegment segment) {
     if (_isScalarEntry) return;
     setState(() {
+      if (_exprEditing) {
+        final operatorIndex = _editOperatorIndex;
+        if (operatorIndex != null) {
+          _editOperandIndex = operatorIndex + 1;
+          _editOperatorIndex = null;
+          _scalarFresh = false;
+        }
+        _active = segment;
+        _buffer = '';
+        return;
+      }
       if (_error != null || _showResult) {
         _resetCalculation();
       }
@@ -293,6 +708,10 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
 
   void _colonOrDotPressed() {
     setState(() {
+      if (_exprEditing) {
+        _colonOrDotInEdit();
+        return;
+      }
       if (_error != null || _showResult) {
         _resetCalculation();
       }
@@ -320,6 +739,10 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
 
   void _operatorPressed(TimeOperator operator) {
     setState(() {
+      if (_exprEditing) {
+        _editOperatorInEdit(operator);
+        return;
+      }
       if (_error != null) {
         _resetCalculation();
       }
@@ -363,11 +786,11 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
     if (_showResult ||
         _error != null ||
         _operands.isEmpty ||
-        _operators.isEmpty) {
+        (!_exprEditing && _operators.isEmpty)) {
       return;
     }
     setState(() {
-      if (_operands.length == _operators.length) {
+      if (!_exprEditing && _operands.length == _operators.length) {
         _appendCurrentOperand();
       }
       try {
@@ -381,22 +804,66 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
         _result = seconds.toInt();
         _showResult = true;
         _error = null;
+        _exprEditing = false;
+        _editOperandIndex = null;
+        _editOperatorIndex = null;
+        _scalarFresh = false;
+        for (var i = 0; i < _operands.length; i++) {
+          final token = _operands[i];
+          final display = token.displayText;
+          if (token.isScalar && display != null && display.endsWith('.')) {
+            _operands[i] = _ExprToken.scalar(
+              token.scalar,
+              display.substring(0, display.length - 1),
+            );
+          }
+        }
         _recordHistory(
           '${_expressionParts(includeCurrentEntry: false).join(' ')} =',
           formatDurationAccumulated(_result!),
         );
       } on TimeMathException catch (exception) {
-        _result = null;
-        _showResult = false;
-        _error = exception.message;
+        if (_exprEditing) {
+          // 编辑态按 = 失败不锁死为报错页：定位除零项供立即修改。
+          final culprit = _firstZeroDivisorIndex();
+          if (culprit != null) {
+            _loadOperandToEditor(culprit);
+          }
+          _error = null;
+        } else {
+          _result = null;
+          _showResult = false;
+          _error = exception.message;
+        }
       }
-      _resetEntry();
+      if (!_exprEditing) {
+        _resetEntry();
+      }
     });
+  }
+
+  int? _firstZeroDivisorIndex() {
+    for (var i = 0; i < _operators.length; i++) {
+      if (_operators[i] != TimeOperator.divide) continue;
+      final right = _operands[i + 1];
+      if (right.isScalar && right.scalar.isZero) return i + 1;
+    }
+    return null;
   }
 
   void _signPressed() {
     if (_isScalarEntry) return;
     setState(() {
+      if (_exprEditing) {
+        if (_editOperatorIndex != null) {
+          _editOperandIndex = _editOperatorIndex! + 1;
+          _editOperatorIndex = null;
+        }
+        _negative = !_negative;
+        final attached = _editOperandIndex;
+        if (attached != null) _syncEditorToOperand(attached);
+        return;
+      }
       if (_error != null || _showResult) {
         _resetCalculation();
       }
@@ -406,12 +873,28 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
 
   void _backspacePressed() {
     setState(() {
+      if (_exprEditing) {
+        _editBackspace();
+        return;
+      }
       if (_error != null) {
         _resetCalculation();
         return;
       }
       if (_showResult) {
-        _resetCalculation();
+        // 结果态退格不再整式清空：进入编辑态并删除最后一项及其连接运算符。
+        _showResult = false;
+        _result = null;
+        _exprEditing = true;
+        if (_operands.length > 1 && _operators.isNotEmpty) {
+          _operands.removeLast();
+          _operators.removeLast();
+          _selectGapForEdit(2 * _operands.length - 1);
+        } else {
+          _operands.clear();
+          _operators.clear();
+          _selectGapForEdit(0);
+        }
         return;
       }
       if (_isScalarEntry) {
@@ -420,17 +903,7 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
         }
         return;
       }
-      if (_buffer.isEmpty) {
-        _setActiveValue(0);
-        _normalizeSegments();
-        _buffer = _activeValueText;
-        return;
-      }
-      final next = _buffer.substring(0, _buffer.length - 1);
-      _buffer = next.isEmpty ? '0' : next;
-      _setActiveValue(int.tryParse(_buffer) ?? 0);
-      _normalizeSegments();
-      _buffer = _activeValueText;
+      _backspaceTimeEntry();
     });
   }
 
@@ -515,7 +988,13 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
               Text(
                 _error != null
                     ? '错误'
-                    : (_showResult ? '结果' : (_isScalarEntry ? '倍数' : '输入')),
+                    : (_showResult && !_exprEditing
+                          ? '结果'
+                          : (_exprEditing &&
+                                    _editOperandIndex == null &&
+                                    _editOperatorIndex == null
+                                ? '插入'
+                                : (_isScalarEntry ? '倍数' : '输入'))),
                 style: TextStyle(
                   fontSize: 15,
                   color: _error != null ? CalcColors.error : secondary,
@@ -560,14 +1039,7 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
             ],
           ),
           const SizedBox(height: 4),
-          Text(
-            _expressionText,
-            key: const Key('duration-calc-expression'),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.right,
-            style: TextStyle(fontSize: 15, color: secondary),
-          ),
+          _expressionLine(context),
           const SizedBox(height: 2),
           SizedBox(
             height: 56,
@@ -592,6 +1064,298 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
           ),
         ],
       ),
+    );
+  }
+
+  _ExpressionOffsets _expressionOffsets() {
+    final buffer = StringBuffer();
+    final operandStarts = <int>[];
+    final operandEnds = <int>[];
+    final operatorStarts = <int>[];
+    final operatorEnds = <int>[];
+    for (var i = 0; i < _operands.length; i++) {
+      final token = _operands[i];
+      operandStarts.add(buffer.length);
+      buffer.write(
+        token.isScalar
+            ? (token.displayText ?? '0')
+            : formatDurationAccumulated(token.seconds.toBigInt().toInt()),
+      );
+      operandEnds.add(buffer.length);
+      if (i < _operators.length) {
+        buffer.write(' ');
+        operatorStarts.add(buffer.length);
+        buffer.write(_operatorSymbol(_operators[i]));
+        operatorEnds.add(buffer.length);
+        buffer.write(' ');
+      }
+    }
+    return _ExpressionOffsets(
+      text: buffer.toString(),
+      operandStarts: operandStarts,
+      operandEnds: operandEnds,
+      operatorStarts: operatorStarts,
+      operatorEnds: operatorEnds,
+    );
+  }
+
+  int _gapCharOffset(int gap, _ExpressionOffsets offsets) {
+    if (gap <= 0) return 0;
+    if (gap.isOdd) {
+      final index = (gap ~/ 2).clamp(0, offsets.operandEnds.length - 1);
+      return offsets.operandEnds[index];
+    }
+    final index = (gap ~/ 2 - 1).clamp(0, offsets.operatorEnds.length - 1);
+    return offsets.operatorEnds[index];
+  }
+
+  int _caretCharOffsetFor(_ExpressionOffsets offsets) {
+    final operandIndex = _editOperandIndex;
+    if (operandIndex != null && operandIndex < offsets.operandEnds.length) {
+      return offsets.operandEnds[operandIndex];
+    }
+    final operatorIndex = _editOperatorIndex;
+    if (operatorIndex != null &&
+        operatorIndex < offsets.operatorStarts.length) {
+      return offsets.operatorStarts[operatorIndex];
+    }
+    final gap = _gapIndex.clamp(0, 2 * _operands.length - 1);
+    return _gapCharOffset(gap, offsets);
+  }
+
+  List<InlineSpan> _expressionChildren(
+    _ExpressionOffsets offsets,
+    TextStyle baseStyle,
+    TextStyle highlightStyle,
+  ) {
+    final text = offsets.text;
+    final children = <InlineSpan>[];
+    var cursor = 0;
+    void addPlain(int to) {
+      if (to > cursor) {
+        children.add(
+          TextSpan(text: text.substring(cursor, to), style: baseStyle),
+        );
+      }
+      cursor = to;
+    }
+
+    for (var i = 0; i < offsets.operandStarts.length; i++) {
+      addPlain(offsets.operandStarts[i]);
+      children.add(
+        TextSpan(
+          text: text.substring(
+            offsets.operandStarts[i],
+            offsets.operandEnds[i],
+          ),
+          style: i == _editOperandIndex ? highlightStyle : baseStyle,
+        ),
+      );
+      cursor = offsets.operandEnds[i];
+      if (i < offsets.operatorStarts.length) {
+        addPlain(offsets.operatorStarts[i]);
+        children.add(
+          TextSpan(
+            text: text.substring(
+              offsets.operatorStarts[i],
+              offsets.operatorEnds[i],
+            ),
+            style: i == _editOperatorIndex ? highlightStyle : baseStyle,
+          ),
+        );
+        cursor = offsets.operatorEnds[i];
+      }
+    }
+    addPlain(text.length);
+    return children;
+  }
+
+  void _applyExpressionTap(int position) {
+    if (_operands.isEmpty) return;
+    final offsets = _expressionOffsets();
+    final pos = position.clamp(0, offsets.text.length);
+    if (pos >= offsets.operandEnds.last) {
+      _selectGapForEdit(2 * _operands.length - 1);
+      return;
+    }
+    for (var i = 0; i < offsets.operandStarts.length; i++) {
+      if (pos >= offsets.operandStarts[i] && pos < offsets.operandEnds[i]) {
+        _loadOperandToEditor(i);
+        return;
+      }
+    }
+    for (var j = 0; j < offsets.operatorStarts.length; j++) {
+      if (pos >= offsets.operatorStarts[j] && pos <= offsets.operatorEnds[j]) {
+        _selectOperatorForEdit(j);
+        return;
+      }
+    }
+    var bestGap = 0;
+    var bestDistance = 1 << 30;
+    final maxGap = 2 * _operands.length - 1;
+    for (var g = 0; g <= maxGap; g++) {
+      final distance = (_gapCharOffset(g, offsets) - pos).abs();
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestGap = g;
+      }
+    }
+    _selectGapForEdit(bestGap);
+  }
+
+  Widget _expressionLine(BuildContext context) {
+    final hasFormula =
+        _error != null ||
+        _showResult ||
+        _operands.isNotEmpty ||
+        _operators.isNotEmpty;
+    final secondary = CalcColors.secondaryText(context);
+    final defaultTextStyle = DefaultTextStyle.of(context);
+    final baseStyle = defaultTextStyle.style.merge(
+      TextStyle(fontSize: 15, color: secondary, fontFeatures: CalcText.tabular),
+    );
+    final highlightStyle = baseStyle.copyWith(
+      color: CalcColors.orange,
+      fontWeight: FontWeight.w600,
+    );
+    final textScaler = MediaQuery.textScalerOf(context);
+
+    final String text;
+    final TextSpan rootSpan;
+    _ExpressionOffsets? offsets;
+    if (_exprEditing) {
+      final built = _expressionOffsets();
+      offsets = built;
+      text = built.text;
+      rootSpan = TextSpan(
+        style: baseStyle,
+        children: _expressionChildren(built, baseStyle, highlightStyle),
+      );
+    } else {
+      text = _expressionText;
+      rootSpan = TextSpan(style: baseStyle, text: text);
+    }
+
+    final painter = TextPainter(
+      text: TextSpan(style: baseStyle, children: <InlineSpan>[rootSpan]),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+      textScaler: textScaler,
+      textHeightBehavior: defaultTextStyle.textHeightBehavior,
+    )..layout();
+    final textWidth = painter.width;
+    final rowHeight = painter.height;
+    final showCaret = _exprEditing && hasFormula;
+    final caretChar = offsets == null ? 0 : _caretCharOffsetFor(offsets);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewportWidth = constraints.maxWidth;
+        final contentWidth = math.max(viewportWidth, textWidth + 8);
+        final left = contentWidth - textWidth - 4;
+        final caretLocal = painter.getOffsetForCaret(
+          TextPosition(offset: caretChar.clamp(0, text.length)),
+          Rect.zero,
+        );
+        final caretX = (left + caretLocal.dx).clamp(0.0, contentWidth - 4);
+
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_exprScrollController.hasClients) return;
+          final position = _exprScrollController.position;
+          final current = position.pixels;
+          double target;
+          if (showCaret) {
+            final minVisible = current + 16;
+            final maxVisible = current + position.viewportDimension - 16;
+            if (caretX < minVisible) {
+              target = caretX - 16;
+            } else if (caretX > maxVisible) {
+              target = caretX - position.viewportDimension + 16;
+            } else {
+              return;
+            }
+          } else {
+            target = position.maxScrollExtent;
+          }
+          target = target.clamp(0.0, position.maxScrollExtent);
+          if ((target - current).abs() > 0.5) {
+            _exprScrollController.jumpTo(target);
+          }
+        });
+
+        return GestureDetector(
+          key: const Key('duration-calc-expression-tap'),
+          behavior: HitTestBehavior.opaque,
+          onTapDown: hasFormula
+              ? (details) {
+                  final scrollOffset = _exprScrollController.hasClients
+                      ? _exprScrollController.offset
+                      : 0.0;
+                  final dx = (details.localPosition.dx + scrollOffset - left)
+                      .clamp(0.0, textWidth);
+                  final position = painter
+                      .getPositionForOffset(
+                        Offset(dx, details.localPosition.dy),
+                      )
+                      .offset
+                      .clamp(0, text.length);
+                  setState(() {
+                    _enterExpressionEdit();
+                    if (!_exprEditing) return;
+                    _applyExpressionTap(position);
+                  });
+                }
+              : null,
+          child: SizedBox(
+            width: viewportWidth,
+            height: rowHeight,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              controller: _exprScrollController,
+              physics: const ClampingScrollPhysics(),
+              child: SizedBox(
+                width: contentWidth,
+                height: rowHeight,
+                child: Stack(
+                  clipBehavior: Clip.hardEdge,
+                  children: [
+                    Positioned(
+                      left: left,
+                      top: 0,
+                      child: SizedBox(
+                        width: textWidth + 2,
+                        height: rowHeight,
+                        child: Text.rich(
+                          rootSpan,
+                          key: const Key('duration-calc-expression'),
+                          maxLines: 1,
+                          softWrap: false,
+                          textScaler: textScaler,
+                          textHeightBehavior:
+                              defaultTextStyle.textHeightBehavior,
+                        ),
+                      ),
+                    ),
+                    if (showCaret)
+                      Positioned(
+                        left: caretX,
+                        top: (rowHeight - 15 * 0.94) / 2,
+                        child: IgnorePointer(
+                          child: Container(
+                            key: const Key('duration-expression-caret'),
+                            width: 4,
+                            height: 15 * 0.94,
+                            color: CalcColors.orange,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 

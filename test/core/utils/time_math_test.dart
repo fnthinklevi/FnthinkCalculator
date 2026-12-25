@@ -181,4 +181,97 @@ void main() {
       ),
     );
   });
+
+  group('tryPreviewTimeExpression 实时预览', () {
+    test('忽略末尾空挂运算符但保留已配对算式', () {
+      expect(
+        tryPreviewTimeExpression(
+          operands: [duration(3600)],
+          operators: const [TimeOperator.add],
+        ),
+        BigInt.from(3600),
+      );
+      expect(
+        tryPreviewTimeExpression(
+          operands: [duration(3600)],
+          operators: const [TimeOperator.multiply],
+        ),
+        BigInt.from(3600),
+      );
+      expect(
+        tryPreviewTimeExpression(
+          operands: [duration(3600), duration(1800), scalar('2')],
+          operators: const [
+            TimeOperator.add,
+            TimeOperator.multiply,
+            TimeOperator.divide,
+          ],
+        ),
+        BigInt.from(7200),
+      );
+    });
+
+    test('正常与优先级结果和正式求值一致', () {
+      expect(
+        tryPreviewTimeExpression(
+          operands: [duration(1800), duration(900)],
+          operators: const [TimeOperator.add],
+        ),
+        BigInt.from(2700),
+      );
+      expect(
+        tryPreviewTimeExpression(
+          operands: [duration(1800), scalar('2.5'), duration(600)],
+          operators: const [TimeOperator.multiply, TimeOperator.add],
+        ),
+        evaluate(
+          [duration(1800), scalar('2.5'), duration(600)],
+          const [TimeOperator.multiply, TimeOperator.add],
+        ),
+      );
+    });
+
+    test('暂时除零、非法类型、负数倍数或超限返回 null', () {
+      expect(
+        tryPreviewTimeExpression(
+          operands: [duration(3600), scalar('0')],
+          operators: const [TimeOperator.divide],
+        ),
+        isNull,
+      );
+      expect(
+        tryPreviewTimeExpression(operands: const [], operators: const []),
+        isNull,
+      );
+      expect(
+        tryPreviewTimeExpression(
+          operands: [duration(60), scalar('2')],
+          operators: const [TimeOperator.add],
+        ),
+        isNull,
+      );
+      expect(
+        tryPreviewTimeExpression(
+          operands: [duration(60), scalar('-2')],
+          operators: const [TimeOperator.multiply],
+        ),
+        isNull,
+      );
+      expect(
+        tryPreviewTimeExpression(
+          operands: [scalar('2'), duration(60)],
+          operators: const [TimeOperator.multiply],
+        ),
+        isNull,
+      );
+      expect(
+        tryPreviewTimeExpression(
+          operands: [duration(3600)],
+          operators: const [],
+          maxAbsSeconds: BigInt.from(100),
+        ),
+        isNull,
+      );
+    });
+  });
 }

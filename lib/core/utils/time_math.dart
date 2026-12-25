@@ -1,6 +1,10 @@
+import '../math/math_error.dart';
 import '../math/rational.dart';
 
 enum TimeOperator { add, subtract, multiply, divide }
+
+bool isTimeScalarOperator(TimeOperator operator) =>
+    operator == TimeOperator.multiply || operator == TimeOperator.divide;
 
 sealed class TimeOperand {
   const TimeOperand();
@@ -85,6 +89,36 @@ BigInt evaluateTimeExpression({
   }
 
   return _roundHalfUp((total as TimeDurationOperand).seconds);
+}
+
+/// 计算当前算式的实时预览结果（四舍五入到秒）。
+///
+/// 末尾尚未配对右操作数的运算符会被忽略；暂时无法求值（如输入中的除零、
+/// 不完整表达式或超过 [maxAbsSeconds]）时返回 null，由界面显示占位而不报错。
+BigInt? tryPreviewTimeExpression({
+  required List<TimeOperand> operands,
+  required List<TimeOperator> operators,
+  BigInt? maxAbsSeconds,
+}) {
+  if (operands.isEmpty) return null;
+  final trimmedOperators = List<TimeOperator>.of(operators);
+  while (trimmedOperators.length > operands.length - 1) {
+    trimmedOperators.removeLast();
+  }
+  if (trimmedOperators.length != operands.length - 1) return null;
+
+  try {
+    final value = evaluateTimeExpression(
+      operands: operands,
+      operators: trimmedOperators,
+    );
+    if (maxAbsSeconds != null && value.abs() > maxAbsSeconds) return null;
+    return value;
+  } on TimeMathException {
+    return null;
+  } on MathException {
+    return null;
+  }
 }
 
 BigInt _roundHalfUp(BigRational value) {
