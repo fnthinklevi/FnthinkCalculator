@@ -1438,7 +1438,7 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
           final diameter = math
               .min(
                 (constraints.maxWidth - gap * 3) / 4,
-                (constraints.maxHeight - gap * 5) / 6,
+                (constraints.maxHeight - gap * 4) / 5,
               )
               .clamp(32.0, 82.0);
 
@@ -1460,7 +1460,7 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
           return Center(
             child: SizedBox(
               width: diameter * 4 + gap * 3,
-              height: diameter * 6 + gap * 5,
+              height: diameter * 5 + gap * 4,
               child: Stack(
                 children: [
                   place(
@@ -1576,14 +1576,15 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
                   place(
                     col: 0,
                     row: 4,
-                    colSpan: 2,
-                    child: _WideZeroKey(
-                      diameter: diameter,
-                      onPressed: () => press(() => _appendDigit('0')),
+                    child: key(
+                      id: 'duration-key-0',
+                      label: '0',
+                      semantic: '0',
+                      onTap: () => _appendDigit('0'),
                     ),
                   ),
                   place(
-                    col: 2,
+                    col: 1,
                     row: 4,
                     child: key(
                       id: 'duration-key-colon',
@@ -1594,7 +1595,7 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
                     ),
                   ),
                   place(
-                    col: 3,
+                    col: 2,
                     row: 4,
                     child: key(
                       id: 'duration-key-subtract',
@@ -1605,12 +1606,14 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
                     ),
                   ),
                   place(
-                    col: 0,
-                    row: 5,
-                    colSpan: 4,
-                    child: _WideEqualsKey(
-                      diameter: diameter,
-                      onPressed: () => press(_equalsPressed),
+                    col: 3,
+                    row: 4,
+                    child: key(
+                      id: 'duration-key-equals',
+                      label: '=',
+                      semantic: '等于',
+                      equals: true,
+                      onTap: _equalsPressed,
                     ),
                   ),
                 ],
@@ -1618,80 +1621,6 @@ class _DurationArithmeticViewState extends State<_DurationArithmeticView> {
             ),
           );
         },
-      ),
-    );
-  }
-}
-
-class _WideZeroKey extends StatelessWidget {
-  const _WideZeroKey({required this.diameter, required this.onPressed});
-
-  final double diameter;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: '0',
-      excludeSemantics: true,
-      child: GestureDetector(
-        key: const Key('duration-key-0'),
-        behavior: HitTestBehavior.opaque,
-        onTap: onPressed,
-        child: Container(
-          decoration: BoxDecoration(
-            color: CalcColors.keyBackground(context),
-            borderRadius: BorderRadius.circular(diameter / 2),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            '0',
-            style: TextStyle(
-              fontSize: CalcText.key,
-              height: 1,
-              color: Theme.of(context).colorScheme.onSurface,
-              fontFeatures: CalcText.tabular,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _WideEqualsKey extends StatelessWidget {
-  const _WideEqualsKey({required this.diameter, required this.onPressed});
-
-  final double diameter;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: '等于',
-      excludeSemantics: true,
-      child: GestureDetector(
-        key: const Key('duration-key-equals'),
-        behavior: HitTestBehavior.opaque,
-        onTap: onPressed,
-        child: Container(
-          decoration: BoxDecoration(
-            color: CalcColors.orange,
-            borderRadius: BorderRadius.circular(diameter / 2),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            '=',
-            style: TextStyle(
-              fontSize: CalcText.key,
-              height: 1,
-              color: Colors.white,
-              fontFeatures: CalcText.tabular,
-            ),
-          ),
-        ),
       ),
     );
   }

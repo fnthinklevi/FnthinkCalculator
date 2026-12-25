@@ -310,7 +310,7 @@ void main() {
     expect(durationDisplay(tester), '38:01:00');
   });
 
-  testWidgets('时长键盘首行顺序与跨格布局', (tester) async {
+  testWidgets('时长键盘四列五行与末行等宽键', (tester) async {
     configureSurface(tester);
     await tester.pumpWidget(harness(const TimeCalculationPage()));
 
@@ -332,14 +332,32 @@ void main() {
     final seven = tester.getSize(find.byKey(const Key('duration-key-7')));
     final zero = tester.getSize(find.byKey(const Key('duration-key-0')));
     final colon = tester.getSize(find.byKey(const Key('duration-key-colon')));
+    final subtract = tester.getSize(
+      find.byKey(const Key('duration-key-subtract')),
+    );
     final equals = tester.getSize(find.byKey(const Key('duration-key-equals')));
 
-    expect(zero.width, closeTo(seven.width * 2 + gap, 0.6));
-    expect(zero.height, closeTo(seven.height, 0.6));
-    expect(colon.width, closeTo(seven.width, 0.6));
-    expect(colon.height, closeTo(seven.height, 0.6));
-    expect(equals.width, closeTo(seven.width * 4 + gap * 3, 0.6));
-    expect(equals.height, closeTo(seven.height, 0.6));
+    // 末行 0 / : / − / = 四个等宽圆键同一行，等于号不再跨整行。
+    final bottomRow = [
+      tester.getCenter(find.byKey(const Key('duration-key-0'))),
+      tester.getCenter(find.byKey(const Key('duration-key-colon'))),
+      tester.getCenter(find.byKey(const Key('duration-key-subtract'))),
+      tester.getCenter(find.byKey(const Key('duration-key-equals'))),
+    ];
+    for (final center in bottomRow) {
+      expect(center.dy, closeTo(bottomRow.first.dy, 0.6), reason: '末行四个键应在同一行');
+    }
+    for (var index = 1; index < bottomRow.length; index++) {
+      expect(
+        bottomRow[index].dx - bottomRow[index - 1].dx,
+        closeTo(seven.width + gap, 0.6),
+        reason: '末行四键应按单格等距排列',
+      );
+    }
+    for (final size in [zero, colon, subtract, equals]) {
+      expect(size.width, closeTo(seven.width, 0.6));
+      expect(size.height, closeTo(seven.height, 0.6));
+    }
     expect(tester.takeException(), isNull);
   });
 
